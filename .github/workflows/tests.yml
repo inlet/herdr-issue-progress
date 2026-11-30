@@ -1,0 +1,35 @@
+# Runs the tests, tests/run.sh, on every push to main and every pull request: the pane's script
+# against stubs of gh, hc and herdr-app, with no network. It holds no credential: no secret is read,
+# the checkout keeps no token, and the token it is given may only read the repo.
+#
+# What runs here is what a Linux machine can run. The part of the progress test that runs the pane
+# in a terminal script(1) makes writes script(1)'s flags as a Mac's takes them, so here it says so
+# and stands down, and the runner's last line names the file among those that ran in part. That part
+# is left to a run on a Mac, where all of it runs.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A pull request's run that a later push has overtaken is cancelled; a push to main never is.
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Have jq
+        run: |
+          command -v jq > /dev/null || { sudo apt-get update && sudo apt-get install -y jq; }
+          jq --version
+      - run: bash tests/run.sh

@@ -1,0 +1,623 @@
+#!/usr/bin/env bash
+# issue-progress open
+# issue-progress place <issue> <terminal>
+# issue-progress draw <issue> <terminal> [<folder>]
+# issue-progress on <criterion>
+#
+# The progress pane (see the README): a pane above a session, in its Herdr tab, that draws how far
+# the issue its worktree is linked to is — the criteria ticked and open, the one the agent is on,
+# and whether the agent works, waits for a person or is idle. An issue is given as 651 or #651.
+#
+#   open    what the plugin's SessionStart hook runs in every session. In a Herdr tab, in a worktree
+#           linked to an issue, it starts `place` behind the session's start and returns at once;
+#           anywhere else it does nothing. It prints nothing and fails nothing, whatever it finds,
+#           because what a SessionStart hook prints goes into the session's context.
+#   place   the pane for <issue> above <terminal>: the terminal's pane split down, the new pane
+#           named progress and swapped above it. Only for an issue with acceptance criteria, and
+#           only one an issue: a pane open for it is found by its label, <repo>.progress=<issue>,
+#           and no second one is opened. When the tab is the one the window shows, the pane is sized
+#           and the keyboard given back to the session at once; otherwise both are left due, in the
+#           worktree's git directory, for the pane's loop.
+#   draw    the loop the pane runs: the issue read from GitHub every fifteen seconds, hc's status
+#           for <terminal> and the criterion named every second, and the drawing painted again when
+#           any of them changed. The first time it finds its tab shown it does what `place` left
+#           due, and never again. A list taller than the pane scrolls beneath its head: the arrows
+#           Herdr makes of the wheel, and the arrow keys and Page Up and Page Down, move it at once, and
+#           it follows the criterion named until it is scrolled, and from there until another is named.
+#           Nothing its terminal is sent is echoed, and anything else draws nothing. It ends, and the
+#           pane with it, when <terminal> does. In <folder> when one is given, else where it is run.
+#   on      the agent names the criterion it begins, by its number in the list. What it names is
+#           kept in the worktree's own git directory, never in the tree and never on GitHub, and
+#           lapses once that criterion is ticked.
+#
+#   exit 0   done; for `place`, a pane is open for the issue; for `draw`, the session ended
+#   exit 1   nothing done, and it says why: no criteria, no pane to stand over, a ticked criterion
+#   exit 2   a failure: bad usage, a read or a command that failed
+#
+# What the agent named is kept with its number and its text, so an edit elsewhere in the body that
+# moves it keeps its mark, and one that rewrites it drops the mark rather than move it to another.
+#
+# A session's tab is seldom the one shown when it starts — never for an agent started in the
+# background — and Herdr does less in a tab it does not show (checked 2026-11-26): it swaps a pane
+# by its target but not by a direction, moves no border, and hc's rows for its terminals are not the
+# ones they will have. A pane is focused only in the shown tab, since focusing one elsewhere takes
+# the window there. So the pane is swapped by its target and named at once, and it is sized, as
+# tall as its drawing and at most half of what it shares with the session, only once its tab is
+# shown, and only that once: a border a person moves after it is theirs. The split gives the pane
+# the tab's keyboard, and it is given back to the session at the same moment, when the pane still
+# has it.
+# The drawing is jq's, which counts a string's characters as the terminal does: the bash a pane may
+# be started with is macOS's 3.2, which without a UTF-8 locale would count bytes.
+set -u -o pipefail
+
+usage() {
+  echo "usage: issue-progress open | place <issue> <terminal> | draw <issue> <terminal> [<folder>]" \
+    "| on <criterion>" >&2
+  exit 2
+}
+fail() { echo "progress: $1" >&2; exit 2; }
+
+command="${1:-}"
+[ "$#" = 0 ] || shift
+case "$command:$#" in
+  open:0|place:2|draw:2|draw:3|on:1) ;;
+  *) usage;;
+esac
+
+me="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+PERIOD=15  # seconds between two reads of the issue from GitHub
+STREAM=0.1  # seconds a steady stream of keys, as the wheel sends, is read in at most; none under bash
+            # 3.2, whose read times out only by whole seconds and then drops what it read
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || STREAM=""
+
+number() {  # $1 = an issue as given, 651 or #651 → n
+  n="${1#\#}"
+  case "$n" in ""|*[!0-9]*) usage;; esac
+}
+
+# The acceptance criteria of an issue's body, as jq reads them: [{done, text}], in the order the body
+# has them. They are the checkboxes under `## Acceptance criteria`, up to the next heading; a
+# criterion goes on over the lines that follow it until a blank line, a bullet or a heading, and
+# reads as one line. A body written in GitHub's editor ends its lines in CR LF.
+CRITERIA='
+def criteria:
+  def flush: if .item then .list += [.item] | .item = null else . end;
+  reduce ((gsub("\r"; "") | split("\n"))[]) as $line ({in: false, list: [], item: null};
+    if ($line | test("^#{1,6}\\s")) then
+      flush | .in = ($line | test("^#{1,6}\\s+acceptance criteria\\s*$"; "i"))
+    elif .in | not then .
+    elif ($line | test("^\\s*[-*+]\\s+\\[[ xX]\\]\\s")) then
+      flush
+      | ($line | capture("^\\s*[-*+]\\s+\\[(?<box>[ xX])\\]\\s+(?<text>.*)$")) as $c
+      | .item = {done: ($c.box != " "), text: $c.text}
+    elif ($line | test("^\\s*([-*+]\\s|$)")) then flush
+    elif .item then .item.text += " " + $line
+    else . end)
+  | flush | .list
+  | map(.text |= (gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")));
+'
+
+# What an issue is about, as jq reads it from its body: the first paragraph under `## What to
+# build`, the heading under which an issue says what it asks for, up to the next heading of its
+# level or above; in a body without that heading, its first paragraph that is not a heading or a
+# `Touches:` line, a line that starts `Touches:`, such as one listing the files an issue touches.
+# A list is no paragraph, so a body of criteria alone has none. The paragraph is read as one line,
+# without the marks Markdown writes around code and bold, and comes as its characters, each with
+# whether it is code, so the drawing can colour the code and still count every character:
+# [[char, code]], or [] when the body has no such paragraph. A backtick with no pair is left out too.
+SUMMARY='
+def summary:
+  def heading: test("^#{1,6}\\s");
+  def level: capture("^(?<h>#+)").h | length;
+  (gsub("\r"; "") | split("\n")) as $lines
+  | ([$lines | to_entries[] | select(.value | test("^#{1,6}\\s+what to build\\s*$"; "i")) | .key][0]) as $at
+  | (if $at == null then $lines
+     else ($lines[$at] | level) as $l | $lines[$at + 1:]
+       | .[0:(first(to_entries[] | select(.value | heading and level <= $l) | .key) // length)]
+     end)
+  | reduce .[] as $line ({para: [], skip: false, done: false};
+      if .done then .
+      elif ($line | test("^\\s*$") or heading or test("^Touches:")) then
+        if (.para | length) > 0 then .done = true else .skip = false end
+      elif ($line | test("^\\s*([-*+]|[0-9]+[.)])\\s")) then
+        if (.para | length) > 0 then .done = true else .skip = true end
+      elif .skip then .
+      else .para += [$line] end)
+  | .para | join(" ") | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")
+  | split("`") | length as $n
+  | [to_entries[] | (.key % 2 == 1 and .key < $n - 1) as $code
+     | (if $code then .value else .value | gsub("\\*\\*"; "") end)
+     | explode[] | [([.] | implode), $code]]
+  | reduce .[] as $c ([]; if $c[0] == " " and (length == 0 or .[-1][0] == " ") then . else . + [$c] end)
+  | if length > 0 and .[-1][0] == " " then .[0:-1] else . end;
+'
+
+# The drawing, from what GitHub said of the issue (or null, when nothing was ever read) to the
+# lines the pane shows, its colours in 24-bit ANSI, and under the title the summary and the
+# number as a link. $width and $height are the pane's, $status hc's word for
+# the session, $on what the agent named (or null), $top the line of the list it was scrolled to (or
+# null, when it follows the criterion named), $failed a line saying a read failed (or ""). Every
+# line keeps off the pane's last column, so nothing wraps, and ends in an erase to its end, so a line
+# painted over a longer one leaves nothing of it. A line's width is counted in what it shows: its
+# colours and the link's destination take no column. The head stands at the top and a list taller
+# than the rest of the pane is cut to it, every criterion drawn whole; before
+# the drawing comes a line for the loop, not drawn: the line of the list shown first, the furthest
+# that can be, and the lines a page moves it.
+DRAWING="$CRITERIA$SUMMARY"'
+def paint($code): "\u001b[" + $code + "m";
+def orange: paint("38;2;226;130;95");
+def green: paint("38;2;124;196;127");
+def bright: paint("38;2;236;236;240");
+def plain: paint("38;2;201;202;209");
+def dim: paint("38;2;139;141;152");
+def track: paint("38;2;58;60;68");
+def soft: paint("38;2;180;182;190");
+def band: paint("48;2;38;32;25");
+def bold: paint("1");
+def unbold: paint("22");
+def underline: paint("4");
+def off: paint("0");
+def eol: "\u001b[K";
+def link($url): "\u001b]8;;" + $url + "\u001b\\";  # OSC 8; an empty $url ends the link
+def repeat($n): if $n > 0 then . * $n else "" end;
+def cut($w): if length <= $w then . elif $w < 2 then .[0:([$w, 0] | max)] else .[0:$w - 1] + "…" end;
+def pad($w): length as $l | . + (" " | repeat($w - $l));
+def wrap($w):
+  if $w < 1 then [.] else
+    reduce (split(" ")[] | select(length > 0)
+            | if length > $w then (. as $s | range(0; length; $w) | $s[.:. + $w]) else . end) as $word ([];
+      if length == 0 then [$word]
+      else (length - 1) as $last
+        | if (.[$last] | length) + 1 + ($word | length) <= $w then .[$last] += " " + $word else . + [$word] end
+      end)
+    | if length == 0 then [""] else . end
+  end;
+def about($w):  # the characters of a summary → its lines, each at most $w wide and broken at a space
+                # where one is, three at most: the third is cut with … when there is more
+  . as $f | length as $n | ([$w, 2] | max) as $w
+  | [{s: 0} | recurse(if .s >= $n then empty else .s as $s
+        | ([range($s + 1; ([$s + $w, $n] | min) + 1) | select(. == $n or $f[.][0] == " ")] | max // $s + $w) as $e
+        | {s: (if $e < $n and $f[$e][0] == " " then $e + 1 else $e end), at: $s, to: $e} end)
+     | select(.to) | [.at, .to]] as $spans
+  | if ($spans | length) <= 3 then $spans | map($f[.[0]:.[1]])
+    else ($spans[0:2] | map($f[.[0]:.[1]]))
+      + [$f[$spans[2][0]:$spans[2][0] + $w - 1] | until(length == 0 or .[-1][0] != " "; .[0:-1]) | . + [["…", false]]]
+    end;
+def tinted:  # a line of the characters of a summary, drawn in its grey and its code bright
+  reduce .[] as [$c, $code] ({code: false, out: ""};
+    (if $code == .code then . else .out += (if $code then bright else soft end) | .code = $code end)
+    | .out += $c)
+  | .out;
+def item($c; $marked; $w):
+  if $marked then
+    ($c.text | wrap($w - 3) | to_entries
+      | map(band + " " + (if .key == 0 then orange + bold + "▸" + unbold else " " end) + " " + bright
+            + (.value | pad($w - 3)) + eol + off))
+    + [band + "   " + orange + ("working on this" | pad($w - 3)) + eol + off]
+  elif $c.done then
+    ($c.text | wrap($w - 3) | to_entries
+      | map(" " + (if .key == 0 then green + bold + "✓" + unbold else " " end) + " " + plain + .value + off + eol))
+  else
+    ($c.text | wrap($w - 3) | to_entries
+      | map(" " + (if .key == 0 then dim + "○" else " " end) + " " + dim + .value + off + eol))
+  end;
+def view($t; $l; $h):  # a list of $l lines shown from its line $t in the $h lines under the head →
+                       # {up, to, down}: the line saying what is above drawn or not, the list shown up
+                       # to its line .to, and the line saying what is below drawn or not. Each of those
+                       # two takes a line of the pane, and only when there is something on its side.
+  (if $t > 0 then 1 else 0 end) as $up
+  | if $t + $h - $up >= $l then {up: $up, to: $l, down: 0}
+    else {up: $up, to: ([$t + $h - $up - 1, $t] | max), down: 1} end;
+def more($arrow; $n; $side; $w):  # the line saying how many criteria are out of view on a side
+  " " + dim + ("\($arrow) \($n) \(if $n == 1 then "criterion" else "criteria" end) \($side)" | cut($w - 1)) + off + eol;
+
+($width - 1) as $w
+| (if $status == "working" then [green, "working"]
+   elif $status == "blocked" or $status == "error" then [orange, "waiting for you"]
+   else [dim, "idle"] end) as [$dot, $word]
+| (.url? | if type == "string" and test("^https?://[!-~]+$") then . else "" end) as $url
+| ("#\($n)" + (if $url == "" then "" else " ↗" end)) as $number
+| (if $url == "" then orange + bold + $number + off
+   else link($url) + orange + bold + underline + $number + off + link("") end) as $linked
+| (if $failed == "" then "" else " " + orange + ($failed | cut($w - 1)) + off end + eol) as $failure
+| if . == null then
+    {top: 0, furthest: 0, page: 1,
+     lines: [" " + $linked + eol, " " + $dot + "●" + off + " " + soft + $word + off + eol, $failure]}
+  else
+    (.body // "" | criteria) as $all
+    | ($all | map(select(.done)) | length) as $done
+    | ($all | length) as $total
+    | (if ($on | type) != "object" then null
+       else [$all | to_entries[] | select(.value.text == $on.text) | .key] as $at
+         | (if ($at | any(. == $on.criterion - 1)) then $on.criterion - 1 else $at[0] end) as $k
+         | if $k == null or $all[$k].done then null else $k end
+       end) as $mark
+    | ("\($done)/\($total) done") as $count
+    | (.state == "CLOSED") as $closed
+    | ("  " + $count + "   ● " + $word + (if $closed then "   closed" else "" end)) as $rest
+    | ([[52, $w - 1 - ($rest | length)] | min, 4] | max) as $bar
+    | (if $total > 0 then ($done * $bar / $total + 0.5 | floor) else 0 end) as $filled
+    | ([" " + $linked + "  " + bright + bold
+         + ((.title // "") | cut($w - 3 - ($number | length))) + off + eol]
+      + (.body // "" | summary | about($w - 1) | map(" " + soft + tinted + off + eol))
+      + [" " + green + ("━" | repeat($filled)) + track + ("━" | repeat($bar - $filled)) + off
+         + "  " + bright + bold + $count + off + "   " + $dot + "●" + off + " " + soft + $word + off
+         + (if $closed then "   " + bright + bold + "closed" + off else "" end) + eol,
+       $failure]) as $head
+    | ($all | to_entries | map(item(.value; .key == $mark; $w))) as $items
+    | ($items | map(length)) as $sizes
+    | [foreach $sizes[] as $s (0; . + $s; . - $s)] as $starts
+    | ($items | add // []) as $list
+    | ($list | length) as $l
+    | ([$height - ($head | length), 0] | max) as $h
+    | (if $l <= $h then 0 else $l - $h + 1 end) as $furthest
+    # Where the list stands unless it was scrolled: at the criterion named, else at the first open
+    # one, with the criterion before it above it where both are wholly in view; at the top when
+    # every one is ticked. $top is where it was scrolled to, or null.
+    | ($mark // [range(0; $total) | select($all[.].done | not)][0]) as $at
+    | (if $at == null then 0
+       elif $at > 0 and $starts[$at] + $sizes[$at] <= view($starts[$at - 1]; $l; $h).to then $starts[$at - 1]
+       else $starts[$at] end) as $follow
+    | ([([$top // $follow, $furthest] | min), 0] | max) as $t
+    | view($t; $l; $h) as $in
+    | {top: $t, furthest: $furthest, page: ([$h - 2, 1] | max),
+       lines: ($head
+         + (if $in.up == 1 then [more("↑"; [$starts[] | select(. < $t)] | length; "above"; $w)] else [] end)
+         + $list[$t:$in.to]
+         + (if $in.down == 1
+            then [more("↓"; [range(0; $sizes | length) | select($starts[.] + $sizes[.] > $in.to)] | length; "below"; $w)]
+            else [] end))}
+  end
+| "\(.top) \(.furthest) \(.page)\n" + (.lines[0:$height] | join("\n"))
+'
+
+kept() {  # → dir, where this worktree keeps the pane's own files: its git directory, never the tree
+  dir="$(git rev-parse --absolute-git-dir 2>/dev/null)/progress" && mkdir -p "$dir" \
+    || fail "could not make a folder in this worktree's git directory"
+}
+
+linked() {  # → n, the issue the branch checked out here is linked to; says why and exits 1 when none
+  local branch
+  branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" \
+    || { echo "progress: not on a branch here, so no issue is linked"; exit 1; }
+  n="$(git config --get "branch.$branch.issue")" \
+    || { echo "progress: $branch is linked to no issue"; exit 1; }
+}
+
+read_issue() {  # $1 = n → said, what GitHub says of the issue on one line; 1 when it did not say
+  said="$(gh issue view "$1" --json number,title,state,body,url 2>/dev/null)" || return 1
+  said="$(jq -c --argjson n "$1" 'select(type == "object" and .number == $n)' <<< "$said" 2>/dev/null)"
+  [ -n "$said" ]
+}
+
+word_of() {  # $1 = what hc said of a terminal → its status word, or nothing. `hc get` gives the
+             # program's whole record, `hc ls` the word alone.
+  jq -r '.status | if type == "object" then .state else . end // empty' <<< "$1" 2>/dev/null
+}
+
+rows_of() {  # $1 = a terminal → its rows, as hc has them; nothing when hc cannot say
+  hc get "$1" --json 2>/dev/null | jq -r '.rows // empty | select(type == "number")' 2>/dev/null
+}
+
+pane_of() {  # $1 = a terminal → pane and tab, the pane Herdr shows it in and that pane's tab. Herdr
+             # may not have taken in a terminal that has just started, so it is asked ten times, half
+             # a second apart.
+  local tries=1 found
+  while :; do
+    found="$(herdr-app ls 2>/dev/null | jq -r --arg t "$1" '[.spaces[]?.tabs[]? | .id as $tab
+      | .terminals[]? | select(.terminal == $t and (.pane // "") != "") | "\($tab)\t\(.pane)"][0] // empty' 2>/dev/null)"
+    tab="${found%%$'\t'*}" pane="${found#*$'\t'}"
+    [ -z "$found" ] || [ -z "$tab" ] || [ -z "$pane" ] || return 0
+    [ "$tries" -lt 10 ] || return 1
+    tries=$((tries + 1))
+    sleep 0.5
+  done
+}
+
+settled() {  # $1 = a terminal, $2 = its rows before a move → its rows once Herdr has resized it, read
+             # ten times at most, a tenth of a second apart; the last read when they never change
+  local tries=0 now
+  while :; do
+    now="$(rows_of "$1")"
+    [ -z "$now" ] || [ "$now" = "$2" ] || { printf '%s' "$now"; return; }
+    [ "$tries" -lt 10 ] || { printf '%s' "${now:-$2}"; return; }
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+}
+
+fit() {  # $1 = a pane, $2 = its terminal, $3 = the rows it should have, $4 = pixels a row as a guess
+         # to begin with; 1 when Herdr would not move the border at all. Herdr moves a border by
+         # pixels and hc counts rows, so the first move is by the guess and every move after it by
+         # the pixels a row the moves so far have shown. Four moves at most, and it stops where a
+         # move moved nothing: a pane a row off its drawing still draws it.
+  local pane=$1 terminal=$2 want=$3 ppr=$4 first rows now px direction moved=0 tries=0 gone
+  first="$(rows_of "$terminal")"
+  [ -n "$first" ] || return 0
+  rows=$first
+  while [ "$rows" != "$want" ] && [ "$tries" -lt 4 ]; do
+    tries=$((tries + 1))
+    if [ "$rows" -gt "$want" ]; then direction=up; px=$(( (rows - want) * ppr ))
+    else direction=down; px=$(( (want - rows) * ppr )); fi
+    # Refused at the first move, it is still due; refused after it, what was moved stands.
+    herdr-app do pane.resize --pane "$pane" --direction "$direction" --px "$px" > /dev/null 2>&1 \
+      || { [ "$tries" -gt 1 ]; return; }
+    if [ "$direction" = up ]; then moved=$((moved - px)); else moved=$((moved + px)); fi
+    now="$(settled "$terminal" "$rows")"
+    [ "$now" != "$rows" ] || return 0
+    rows=$now
+    gone=$((rows - first))
+    # Pixels a row: all that was moved over all the rows it moved, rounded, when both went one way.
+    if [ "$gone" -lt 0 ] && [ "$moved" -lt 0 ]; then ppr=$(( (0 - moved + (0 - gone) / 2) / (0 - gone) ))
+    elif [ "$gone" -gt 0 ] && [ "$moved" -gt 0 ]; then ppr=$(( (moved + gone / 2) / gone )); fi
+    [ "$ppr" -gt 0 ] || return 0
+  done
+}
+
+steady() {  # $1, $2 = two terminals → "<rows> <rows>", theirs once two reads a fifth of a second apart
+            # agree, as Herdr resizes them when it shows their tab; ten reads at most. 1 when hc
+            # cannot say.
+  local before="" now tries=0
+  while :; do
+    now="$(rows_of "$1") $(rows_of "$2")"
+    case "$now" in [0-9]*" "[0-9]*) ;; *) return 1;; esac
+    [ "$now" != "$before" ] && [ "$tries" -lt 10 ] || { printf '%s' "$now"; return 0; }
+    before=$now
+    tries=$((tries + 1))
+    sleep 0.2
+  done
+}
+
+shown_is() {  # $1 = a tab → whether the window shows it now; shown is what Herdr said of the window
+  shown="$(herdr-app status 2>/dev/null)" || return 1
+  [ "$(jq -r '.tab // empty' <<< "$shown" 2>/dev/null)" = "$1" ]
+}
+
+tall() {  # $1 = columns → the lines the issue's drawing takes at that width, drawn whole: what jq
+          # gives, but for its first line, which says where the list stands
+  jq -r --argjson n "$n" --argjson width "$1" --argjson height 100000 --arg status idle \
+    --argjson on null --argjson top null --arg failed "" "$DRAWING" <<< "${issue:-null}" \
+    | tail -n +2 | wc -l | tr -d ' '
+}
+
+settle() {  # what is due once the pane's tab is shown, which it is now: the pane `new` (its terminal
+            # `shell`) as tall as its drawing and a row for the working on this a mark adds, at most
+            # half of the rows it shares with the session's pane `pane` (its terminal `terminal`);
+            # then the keyboard back to the session, if the pane has it. 1 when Herdr would not move
+            # the border, so it is due still.
+  local both cols want half guess
+  both="$(steady "$terminal" "$shell")" || return 0
+  cols="$(hc get "$shell" --json 2>/dev/null | jq -r '.cols // empty' 2>/dev/null)"
+  case "$cols" in ""|*[!0-9]*) cols=80;; esac
+  want=$(( $(tall "$cols") + 1 ))
+  half=$(( (${both% *} + ${both#* }) / 2 ))
+  [ "$want" -le "$half" ] || want=$half
+  # A row is some 1.3 times the font's size in pixels: measured at 15.8 for a font of 12.
+  guess="$(jq -r '(.font_size // 12) * (.zoom // 1) * 1.3 | floor' <<< "$shown" 2>/dev/null)"
+  case "$guess" in ""|*[!0-9]*|0) guess=15;; esac
+  fit "$new" "$shell" "$want" "$guess" || return 1
+  if shown_is "$tab" && [ "$(jq -r '.focused_pane // empty' <<< "$shown" 2>/dev/null)" = "$new" ]; then
+    herdr-app do pane.focus --pane "$pane" > /dev/null 2>&1 || true
+  fi
+}
+
+due() {  # → whether `place` left the pane's sizing due, and tab, pane, new and shell when it did
+  local said
+  [ -f "$dir/due.json" ] || return 1
+  said="$(jq -r 'select(type == "object") | [.tab, .pane, .new, .shell] | map(. // "") | @tsv' \
+    "$dir/due.json" 2>/dev/null)" || return 1
+  IFS=$'\t' read -r tab pane new shell <<< "$said"
+  [ -n "$tab" ] && [ -n "$pane" ] && [ -n "$new" ] && [ -n "$shell" ]
+}
+
+show() {  # paints the drawing for what is known now over what stands, from the top, and only when it
+          # changed: no clear, so no flicker. The pane's size is its terminal's, or COLUMNS and LINES
+          # when it draws to something else.
+  local on size drawing
+  on="$(jq -c 'select(type == "object" and (.criterion | type) == "number" and (.text | type) == "string")' \
+    "$dir/on" 2>/dev/null | head -1)"
+  # The list stands where it was scrolled to until the agent names another criterion than the one it
+  # followed, and then follows that one: what is named is compared, not when, so naming the same
+  # criterion again leaves the list where it is.
+  [ "$on" = "$followed" ] || { followed=$on; scrolled=""; }
+  size=""
+  if [ -t 1 ]; then size="$(stty size < /dev/tty 2>/dev/null)"; fi
+  case "$size" in [0-9]*" "[0-9]*) rows=${size% *}; cols=${size#* };; *) rows=${LINES:-24}; cols=${COLUMNS:-80};; esac
+  case "$rows$cols" in *[!0-9]*) rows=24; cols=80;; esac
+  drawing="$(jq -r --argjson n "$n" --argjson width "$cols" --argjson height "$rows" \
+    --arg status "$word" --argjson on "${on:-null}" --argjson top "${scrolled:-null}" --arg failed "$failed" \
+    "$DRAWING" <<< "${issue:-null}" 2>/dev/null)"
+  [ -n "$drawing" ] || return 0
+  # Its first line says where the list stands, how far down it can stand and the lines of a page. A
+  # list that was scrolled keeps where it stands now, so one a read left shorter stays at its end.
+  read -r stands furthest page <<< "${drawing%%$'\n'*}"
+  drawing="${drawing#*$'\n'}"
+  [ -z "$scrolled" ] || scrolled=$stands
+  if [ "$drawing" != "$last" ] || [ "$rows $cols" != "$painted" ]; then
+    printf '\033[H%s\033[J' "$drawing"
+    last=$drawing painted="$rows $cols"
+  fi
+}
+
+sent() {  # $1 = what the pane's terminal was sent, $2 = a key's sequence → times, how often it is in it
+  local rest="${1//"$2"/}"
+  times=$(( (${#1} - ${#rest}) / ${#2} ))
+}
+
+scroll() {  # $1 = what the pane's terminal was sent → the list moved by the arrows and pages in it and
+            # painted at once, no further than its first and last lines; whatever else was sent does
+            # nothing. An arrow comes as ESC [ A, or as ESC O A from a terminal in its application mode.
+  local by=0 to times
+  sent "$1" $'\033[A'; by=$((by - times)); sent "$1" $'\033OA'; by=$((by - times))
+  sent "$1" $'\033[B'; by=$((by + times)); sent "$1" $'\033OB'; by=$((by + times))
+  sent "$1" $'\033[5~'; by=$((by - times * page)); sent "$1" $'\033[6~'; by=$((by + times * page))
+  # A list that fits moves nothing, and neither does a key that would move the list nowhere: it goes
+  # on following the criterion named.
+  [ "$by" != 0 ] && [ "$furthest" -gt 0 ] || return 0
+  to=$((stands + by))
+  [ "$to" -ge 0 ] || to=0
+  [ "$to" -le "$furthest" ] || to=$furthest
+  [ "$to" != "$stands" ] || return 0
+  scrolled=$to
+  show
+}
+
+listen() {  # the loop's second: slept, when the pane draws to no terminal; else waited out on what its
+            # terminal is sent, read as it comes, so a scroll moves the list at once. The second is
+            # `sleep 1` either way, beside the wait here, and the wait goes on while it lasts: a read
+            # of the terminal waits a tenth of a second at most for a key, as `draw` set it to, and
+            # hands on what it read once the keys pause for that long, or after STREAM. A second ends
+            # a tenth of a second late at most, or under bash 3.2 when a steady stream pauses.
+  local clock keys
+  if [ -z "$tty" ]; then sleep 1; return; fi
+  sleep 1 & clock=$!
+  while kill -0 "$clock" 2>/dev/null; do
+    # Not `read -n`, `-d` or `-s`: on a terminal they set it to take an interrupt from a key.
+    keys=""
+    if [ -n "$STREAM" ]; then IFS= read -r -t "$STREAM" keys; else IFS= read -r keys; fi
+    [ -z "$keys" ] || scroll "$keys"
+  done
+  wait "$clock"
+}
+
+drain() {  # reads away what the pane's terminal was sent, so none of it piles up for whatever reads it
+           # next; it finds what was sent, or nothing within a tenth of a second, as `draw` set it to
+  [ -z "$tty" ] || while IFS= read -r _; do :; done
+}
+
+case "$command" in
+  open)
+    # Nothing here may print, fail or wait: what a SessionStart hook prints goes into the session's
+    # context, and the session does not start until the hook returns.
+    trap 'exit 0' EXIT
+    [ -t 0 ] || cat > /dev/null  # the hook's JSON; the session's folder is Claude Code's project
+    cd "${CLAUDE_PROJECT_DIR:-.}" 2>/dev/null || exit 0
+    terminal="${HC_TERMINAL_ID:-}"
+    [ -n "$terminal" ] || exit 0  # not a terminal of hc's, so in no Herdr tab
+    command -v herdr-app > /dev/null 2>&1 || exit 0
+    gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 0
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || exit 0
+    [ "$gitdir" != "$common" ] || exit 0  # the main checkout
+    branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || exit 0
+    n="$(git config --get "branch.$branch.issue" 2>/dev/null)" || exit 0
+    case "$n" in ""|*[!0-9]*) exit 0;; esac
+    # GitHub and Herdr take seconds, so they are asked by a process of its own, which the hook does
+    # not wait for and which outlives it.
+    nohup "${BASH:-bash}" "$me" place "$n" "$terminal" < /dev/null > /dev/null 2>&1 &
+    exit 0;;
+
+  place)
+    number "$1"; terminal=$2
+    common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || fail "not in a checkout of the repo"
+    repo="$(basename "$(dirname "$common")")"
+    folder="$(git rev-parse --show-toplevel)" || fail "not in a checkout of the repo"
+    listed="$(hc ls --json --label "$repo.progress=$n" 2>/dev/null)" || fail "could not ask hc for #$n's pane"
+    open="$(jq -r '.terminals[0].address // empty' <<< "$listed" 2>/dev/null)"
+    if [ -n "$open" ]; then echo "#$n: its progress pane is open ($open)"; exit 0; fi
+    read_issue "$n" || fail "could not read #$n from GitHub"
+    issue=$said
+    [ "$(jq -r "$CRITERIA"'.body // "" | criteria | length' <<< "$issue")" -gt 0 ] 2>/dev/null \
+      || { echo "#$n: has no acceptance criteria, so no pane is opened"; exit 1; }
+    pane_of "$terminal" || { echo "#$n: $terminal is in no Herdr pane, so no pane is opened"; exit 1; }
+    kept
+    rm -f "$dir/due.json"  # what an earlier pane left due is not this one's
+    printf '%s\n' "$issue" > "$dir/issue.json"  # the pane's first drawing, before its first read
+    # The pane runs on the session's PATH rather than Herdr's, which may not have gh, hc or jq on it.
+    argv="$(jq -cn --arg path "PATH=$PATH" --arg me "$me" --arg n "$n" --arg t "$terminal" --arg f "$folder" \
+      '["/usr/bin/env", $path, "bash", $me, "draw", $n, $t, $f]')"
+    answer="$(herdr-app do pane.split --pane "$pane" --direction down --argv "$argv" 2>/dev/null)" \
+      || fail "Herdr did not split $pane"
+    new="$(jq -r '.pane // empty' <<< "$answer" 2>/dev/null)"
+    shell="$(jq -r '.terminal // empty' <<< "$answer" 2>/dev/null)"
+    [ -n "$new" ] && [ -n "$shell" ] || fail "Herdr split $pane, but named no pane and terminal for it"
+    hc label "$shell" "$repo.progress=$n" > /dev/null 2>&1 \
+      || echo "progress: could not label $shell, so a second pane for #$n would not find it" >&2
+    herdr-app do pane.rename --pane "$new" --name progress > /dev/null 2>&1 \
+      || echo "progress: Herdr did not name $new, so its title is its program's" >&2
+    herdr-app do pane.swap --pane "$new" --target "$pane" > /dev/null 2>&1 \
+      || echo "progress: Herdr did not swap $new above $pane, so it stands below the session" >&2
+    if shown_is "$tab" && settle; then
+      echo "#$n: its progress pane is open above $terminal ($shell)"
+    else
+      jq -n --arg tab "$tab" --arg pane "$pane" --arg new "$new" --arg shell "$shell" \
+        '{tab: $tab, pane: $pane, new: $new, shell: $shell}' > "$dir/due.json" \
+        || fail "could not leave the pane's sizing due in $dir"
+      echo "#$n: its progress pane is open above $terminal ($shell), and is sized once its tab is shown"
+    fi;;
+
+  draw)
+    number "$1"; terminal=$2
+    [ -z "${3:-}" ] || cd "$3" 2>/dev/null || fail "could not go to $3"
+    kept
+    issue="$(jq -c --argjson n "$n" 'select(type == "object" and .number == $n)' "$dir/issue.json" 2>/dev/null)"
+    read_at="$(jq -r '.read_at // empty' <<< "${issue:-null}" 2>/dev/null)"
+    failed="" last="" painted="" tick=0 misses=0
+    scrolled="" followed="" stands=0 furthest=0 page=1
+    # The alternate screen, no cursor, no wrapping, and all three given back when the loop ends.
+    printf '\033[?1049h\033[?25l\033[?7l'
+    # The pane takes a scroll and nothing else. Herdr sends the wheel to a program on the alternate
+    # screen as arrow keys, which the loop reads as they come, and a terminal as it starts echoes what
+    # it is sent, acts on an interrupt or a stop, and holds or drops its output on a key, so its
+    # terminal does none of that while the loop runs: it hands on each key as it comes, waits a tenth
+    # of a second at most for one, and is given back as it was when the loop ends, with nothing left
+    # in it: a terminal given back with input waiting echoes it then. Mouse reports are never asked
+    # for, since Herdr would then hand the pane the Cmd-click that opens the issue's link. Only a
+    # terminal the pane draws to is touched: a test's stdin may be a person's.
+    tty=""
+    if [ -t 0 ] && [ -t 1 ]; then
+      tty="$(stty -g 2>/dev/null)" && stty -echo -icanon -isig -iexten -ixon min 0 time 1 2>/dev/null || tty=""
+    fi
+    trap 'printf "\033[?7h\033[?25h\033[?1049l"; drain; [ -z "$tty" ] || stty "$tty" 2>/dev/null' EXIT
+    trap 'exit 0' HUP INT TERM
+    while :; do
+      # The session: gone when hc says it finished or no longer knows it, and when hc has not
+      # answered for half a minute.
+      if said="$(hc get "$terminal" --json 2>&1)"; then
+        misses=0
+        [ "$(jq -r '.state // empty' <<< "$said" 2>/dev/null)" != finished ] || exit 0
+      else
+        case "$said" in *not_found*) exit 0;; esac
+        misses=$((misses + 1))
+        [ "$misses" -lt 30 ] || exit 0
+      fi
+      word="$(word_of "$said")"
+      # What place left due is done the first time the tab is shown, and the file says it is done.
+      if [ -n "${issue:-}" ] && due && shown_is "$tab"; then settle && rm -f "$dir/due.json"; fi
+      # What it has is painted first, the read kept from before or the one place left, and GitHub
+      # is asked after it, so the pane is never blank while GitHub answers.
+      show
+      if [ $((tick % PERIOD)) = 0 ]; then
+        if read_issue "$n"; then
+          read_at="$(date +%H:%M:%S)"
+          issue="$(jq -c --arg at "$read_at" '. + {read_at: $at}' <<< "$said")"
+          failed=""
+          printf '%s\n' "$issue" > "$dir/issue.json.new" && mv "$dir/issue.json.new" "$dir/issue.json"
+        else
+          failed="GitHub did not answer at $(date +%H:%M:%S)${read_at:+; this is #$n as read at $read_at}"
+        fi
+        show
+      fi
+      listen
+      tick=$((tick + 1))
+    done;;
+
+  on)
+    case "$1" in ""|*[!0-9]*|0) usage;; esac
+    k=$1
+    linked
+    read_issue "$n" || fail "could not read #$n from GitHub"
+    criterion="$(jq -c --argjson k "$k" "$CRITERIA"'(.body // "" | criteria) as $all
+      | {count: ($all | length), item: $all[$k - 1]}' <<< "$said")" || fail "could not read #$n's criteria"
+    count="$(jq -r .count <<< "$criterion")"
+    [ "$(jq -r '.item != null' <<< "$criterion")" = true ] \
+      || fail "#$n has $count criteria, so it has no criterion $k"
+    text="$(jq -r .item.text <<< "$criterion")"
+    if [ "$(jq -r .item.done <<< "$criterion")" = true ]; then
+      echo "#$n: criterion $k is ticked already, so it is not named: $text"
+      exit 1
+    fi
+    kept
+    jq -n --argjson k "$k" --arg text "$text" '{criterion: $k, text: $text}' > "$dir/on.new" \
+      && mv "$dir/on.new" "$dir/on" || fail "could not keep what was named in $dir"
+    echo "#$n: on criterion $k: $text";;
+esac

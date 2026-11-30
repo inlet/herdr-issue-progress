@@ -1,0 +1,14 @@
+{
+  "name": "herdr-issue-progress",
+  "description": "A progress pane in Herdr that draws how far the GitHub issue of a Claude Code session is.",
+  "owner": {
+    "name": "inlet"
+  },
+  "plugins": [
+    {
+      "name": "herdr-issue-progress",
+      "source": "./",
+      "description": "A pane above a Claude Code session in Herdr that draws how far the worktree's GitHub issue is: its acceptance criteria ticked and open, and the one the agent is on."
+    }
+  ]
+}

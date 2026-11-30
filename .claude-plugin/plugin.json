@@ -1,0 +1,10 @@
+{
+  "name": "herdr-issue-progress",
+  "version": "0.1.0",
+  "description": "A pane above a Claude Code session in Herdr that draws how far the worktree's GitHub issue is: its acceptance criteria ticked and open, and the one the agent is on.",
+  "author": {
+    "name": "inlet"
+  },
+  "homepage": "https://github.com/inlet/herdr-issue-progress",
+  "repository": "https://github.com/inlet/herdr-issue-progress"
+}

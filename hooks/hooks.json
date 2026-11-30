@@ -1,0 +1,15 @@
+{
+  "description": "Opens the progress pane above a session in a Herdr tab, in a worktree linked to a GitHub issue with acceptance criteria. Prints nothing and returns at once.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/issue-progress open"
+          }
+        ]
+      }
+    ]
+  }
+}

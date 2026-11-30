@@ -103,9 +103,16 @@ To have everyone who opens a repo in Claude Code offered the plugin, add it to t
 ```json
 {
   "extraKnownMarketplaces": {
-    "herdr-issue-progress": { "source": { "source": "github", "repo": "inlet/herdr-issue-progress" } }
+    "herdr-issue-progress": {
+      "source": {
+        "source": "github",
+        "repo": "inlet/herdr-issue-progress"
+      }
+    }
   },
-  "enabledPlugins": { "herdr-issue-progress@herdr-issue-progress": true }
+  "enabledPlugins": {
+    "herdr-issue-progress@herdr-issue-progress": true
+  }
 }
 ```
 

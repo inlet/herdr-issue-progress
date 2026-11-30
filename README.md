@@ -19,6 +19,40 @@ on.
  ↓ 7 criteria below
 ```
 
+## It ticks nothing
+
+The plugin only shows. The pane reads the issue on GitHub and draws what is ticked there. Nothing
+in the plugin ticks a criterion, and none of its commands writes to GitHub. The agent ticks: it edits
+the issue's body itself, with `gh`, the moment a criterion is proven. So the pane is only as
+current as the agent's ticks, and the state of the work lives on the issue, for the pane and for
+whoever picks the work up next.
+
+## Tell your agent to tick
+
+The pane is made for issues such as the tickets `/to-tickets` from
+[Matt Pocock's skills](https://github.com/mattpocock/skills) publishes: each has a
+`## What to build` paragraph and `## Acceptance criteria` checkboxes, the body the pane reads. The
+skills that then build a ticket, such as `/implement` and `/implement-spec`, tick no criterion.
+They close the issue when the work is done, and until then the bar stays at nothing done.
+
+The plugin's own skill asks the agent to tick, but Claude loads a skill only when it judges that
+the skill fits, and a workflow that says step by step what to do leaves it little reason to. So put
+it in your agent instructions, in a `CLAUDE.md`: the repo's, or your own `~/.claude/CLAUDE.md`:
+
+```markdown
+## Acceptance criteria on GitHub issues
+
+When you work on a GitHub issue with an `## Acceptance criteria` list:
+
+- Before you begin a criterion, run `issue-progress on <n>`, where n is its number in the list
+  (1 for the first checkbox).
+- The moment a criterion is proven (its test is green, or a command answers as the criterion
+  says), tick it on the issue in a write of its own: read the body with
+  `gh issue view <issue> --json body -q .body`, change that one `- [ ]` to `- [x]`, and write it
+  back with `gh issue edit <issue> --body-file -`. Never tick them all at once at the end.
+- The ticks on the issue are the state of the work: whoever continues reads them there.
+```
+
 ## What it draws
 
 - **The issue's number and title.** The number is drawn `#651 ↗`, orange and underlined. It is a
@@ -119,7 +153,9 @@ To have everyone who opens a repo in Claude Code offered the plugin, add it to t
 ### What an agent gets
 
 With the plugin enabled, Claude Code puts its `bin/` on the Bash tool's PATH, so an agent runs
-`issue-progress on 3` by its bare name. The plugin's `issue-progress` skill tells the agent when.
+`issue-progress on 3` by its bare name. The plugin's `issue-progress` skill tells the agent when,
+and to tick each criterion on the issue. Claude does not always load it, so
+[tell your agent to tick](#tell-your-agent-to-tick) in its instructions as well.
 
 ## The contract a project meets
 
@@ -156,9 +192,11 @@ With the plugin enabled, Claude Code puts its `bin/` on the Bash tool's PATH, so
    ```
 
    That exits 0 once named, 1 when that criterion is ticked already or the branch is linked to no
-   issue, and 2 when the issue has no such criterion or GitHub cannot be read. It ticks the criterion on GitHub the moment its proof is
-   in. The tick is the checkpoint: the pane reads it, and the mark lapses with it. A session that
-   names nothing has nothing marked; nothing guesses.
+   issue, and 2 when the issue has no such criterion or GitHub cannot be read. The agent ticks the
+   criterion on GitHub itself the moment its proof is in; the plugin does not, see
+   [Tell your agent to tick](#tell-your-agent-to-tick). The tick is the checkpoint: the pane reads
+   it, and the mark lapses with it. A session that names nothing has nothing marked; nothing
+   guesses.
 
 ## Where the state lives
 

@@ -53,6 +53,20 @@ When you work on a GitHub issue with an `## Acceptance criteria` list:
 - The ticks on the issue are the state of the work: whoever continues reads them there.
 ```
 
+## One session per ticket
+
+The pane opens when a session starts in a worktree whose branch is linked to its issue. None of
+those skills sets that link, and `/implement-spec` builds its tickets with subagents inside one
+session, so no session starts in their worktrees and no pane opens. Give each ticket a session of
+its own:
+
+```sh
+git worktree add -b issue-42 <folder> main
+git config branch.issue-42.issue 42
+```
+
+Then start Claude in `<folder>`, in a Herdr tab, and run `/implement 42`.
+
 ## What it draws
 
 - **The issue's number and title.** The number is drawn `#651 ↗`, orange and underlined. It is a

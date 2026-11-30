@@ -1,6 +1,6 @@
 # herdr-issue-progress
 
-![The progress pane above a Claude Code session working on issue #758: a bar at 5/13 done, five criteria ticked and the sixth marked "working on this"](https://github.com/user-attachments/assets/1018b924-5667-4420-9898-2cad41548fbf)
+![The progress pane above a Claude Code session working on issue #758: a bar at 5/13 done, five criteria ticked and the sixth marked "working on this"](https://github.com/user-attachments/assets/9c9a7a3f-c9d3-450f-9f2b-6fa135a963e4)
 
 A Claude Code plugin that opens a **progress pane** above a session in Herdr:
 when the session runs in a git worktree whose branch is linked to a GitHub issue with acceptance

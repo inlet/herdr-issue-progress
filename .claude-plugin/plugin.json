@@ -6,5 +6,6 @@
     "name": "inlet"
   },
   "homepage": "https://github.com/inlet/herdr-issue-progress",
-  "repository": "https://github.com/inlet/herdr-issue-progress"
+  "repository": "https://github.com/inlet/herdr-issue-progress",
+  "license": "MIT"
 }

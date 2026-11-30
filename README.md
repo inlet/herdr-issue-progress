@@ -189,3 +189,7 @@ They take a minute or two and need no network: `gh`, `hc` and `herdr-app` are st
 `script(1)` makes runs on a Mac only. Elsewhere it stands down, and the runner's last line names
 the file among those that ran in part. CI (`.github/workflows/tests.yml`) runs them on Linux on
 every push to `main` and every pull request.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
